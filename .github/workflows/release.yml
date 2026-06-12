@@ -1,0 +1,67 @@
+name: Release RISEPulse
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-and-upload:
+    name: Build for ${{ matrix.job.target }}${{ matrix.job.suffix }}
+    runs-on: ${{ matrix.job.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        job:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, use_zigbuild: true, cpu_flag: "", suffix: "" }
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, use_zigbuild: true, cpu_flag: "-C target-cpu=x86-64-v3", suffix: "-avx2" }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, use_zigbuild: true, cpu_flag: "", suffix: "" }
+          
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest, use_zigbuild: true, cpu_flag: "", suffix: "" }
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest, use_zigbuild: true, cpu_flag: "-C target-cpu=x86-64-v3", suffix: "-avx2" }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-latest, use_zigbuild: true, cpu_flag: "", suffix: "" }
+          
+          - { target: x86_64-apple-darwin, os: macos-latest, use_zigbuild: false, cpu_flag: "", suffix: "" }
+          - { target: aarch64-apple-darwin, os: macos-latest, use_zigbuild: false, cpu_flag: "", suffix: "" }
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.job.target }}
+
+      - name: Install Zig (for Linux cross-compilation)
+        if: matrix.job.use_zigbuild == true
+        uses: goto-bus-stop/setup-zig@v2
+
+      - name: Install cargo-zigbuild
+        if: matrix.job.use_zigbuild == true
+        run: pip3 install cargo-zigbuild
+
+      - name: Build Binary
+        env:
+          RUSTFLAGS: ${{ matrix.job.cpu_flag }}
+        shell: bash
+        run: |
+          if [ "${{ matrix.job.use_zigbuild }}" == "true" ]; then
+            cargo zigbuild --release --target ${{ matrix.job.target }}
+          else
+            cargo build --release --target ${{ matrix.job.target }}
+          fi
+
+      - name: Rename Binary for Release
+        run: |
+          mv target/${{ matrix.job.target }}/release/risepulse risepulse-${{ matrix.job.target }}${{ matrix.job.suffix }}
+
+      - name: Upload to GitHub Releases
+        uses: softprops/action-gh-release@v1
+        with:
+          files: |
+            risepulse-*
+            risepulse-payload-gen.py
+            requirements.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

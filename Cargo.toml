@@ -1,0 +1,30 @@
+[package]
+name = "risepulse"
+version = "0.1.0"
+edition = "2024"
+authors = ["xSoshiant", "R.I.S.E. (RISE Is Social Exhumed)"]
+description = "RISEPulse: A SMTP/IMAP benchmarking suite for high-performance mail servers/Deltachat relays."
+repository = "https://github.com/riselabs-group/risepulse"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+keywords = ["benchmark", "smtp", "imap", "mail-server", "load-testing", "deltachat"]
+categories = ["command-line-utilities", "network-programming"]
+
+[dependencies]
+tokio = { version = "1.35", features = ["full"] }
+async-imap = { version = "0.9.7", default-features = false, features = ["runtime-tokio"] }
+tokio-rustls = "0.24"
+rustls = { version = "0.21", features = ["dangerous_configuration"] }
+rand = "0.8"
+base64 = "0.21"
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+humantime-serde = "1.1.1"
+mimalloc = { version = "0.1", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
