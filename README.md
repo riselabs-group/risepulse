@@ -25,12 +25,49 @@ python3 risepulse-payload-gen.py
 ```
 
 ### 2. Execution
-Run the compiled binary. If no `config.toml` is found, RISEPulse will generate a documented template for you.
+Run the compiled binary. If no `config.toml` is found, RISEPulse generates a documented template.
+
 ```bash
-chmod +x risepulse-linux-x86_64-gnu
+chmod +x risepulse-linux-x86_64-gnu-avx2
 ./risepulse-linux-x86_64-gnu-avx2
 ```
-Edit the generated `config.toml` with your target server IP, ports, and credentials, then rerun the executable to access the interactive orchestration dashboard.
+
+Edit `config.toml` with the target server, ports, credentials, and a **fresh `benchmark_run_id` for every repetition**. The run ID is embedded in each message and used by IMAP verification so stale mailbox contents cannot be counted as new deliveries.
+
+For reproducible automation, bypass the interactive menu:
+
+```bash
+# Scenario 1: P2P
+./risepulse-linux-x86_64-gnu-avx2 --scenario 1
+
+# Scenario 2: broadcast fan-out
+./risepulse-linux-x86_64-gnu-avx2 --scenario 2
+```
+
+RISEPulse writes a human-readable text report and a machine-readable JSON report under `results/`:
+
+```text
+results/<run-id>/scenario1.txt
+results/<run-id>/scenario1.json
+results/<run-id>/scenario2.txt
+results/<run-id>/scenario2.json
+```
+
+Reports are written through a temporary file and atomically published. Existing reports are never overwritten; reusing a run ID fails closed. Keep `random_seed` identical across directly compared variants so payload assignment and configured jitter are reproducible. Archive the exact config, Cargo lockfile, binary checksum, and both reports with each benchmark run. Do not commit real passwords from `config.toml`.
+
+### 3. Measurement integrity
+
+The benchmark build:
+
+- verifies the exact run-specific sequence set with `X-RISEPulse-Run-ID` and `X-RISEPulse-Sequence`;
+- rejects missing, duplicate, unexpected, malformed, and stale-run observations;
+- requires the final SMTP response after `DATA` to be `250` before counting a message as accepted;
+- reports nearest-rank p50, p95, and p99 latency;
+- records expected, SMTP-accepted, and IMAP-observed counts separately;
+- rejects reused broadcast run IDs found in subscriber mailboxes;
+- starts end-to-end timing before injection begins.
+
+A benchmark is not trustworthy if the load generator itself saturates. Capture RISEPulse CPU, RSS, file descriptors, socket errors, and event-channel pressure alongside server telemetry.
 
 ## 👥 Contributing
 Maintained by `@xSoshiant` @ [R.I.S.E. Labs](https://github.com/riselabs-group). 

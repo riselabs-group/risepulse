@@ -1,31 +1,71 @@
 use crate::config::Config;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
 use std::sync::Arc;
 
-pub struct NoCertificateVerification;
+#[derive(Debug)]
+struct InsecureSkipCertificateVerification {
+    supported_schemes: Vec<SignatureScheme>,
+}
 
-impl rustls::client::ServerCertVerifier for NoCertificateVerification {
+impl InsecureSkipCertificateVerification {
+    fn new() -> Self {
+        let provider = rustls::crypto::ring::default_provider();
+        Self {
+            supported_schemes: provider
+                .signature_verification_algorithms
+                .supported_schemes(),
+        }
+    }
+}
+
+impl ServerCertVerifier for InsecureSkipCertificateVerification {
     fn verify_server_cert(
         &self,
-        _e: &rustls::Certificate,
-        _i: &[rustls::Certificate],
-        _s: &rustls::ServerName,
-        _scts: &mut dyn Iterator<Item = &[u8]>,
-        _o: &[u8],
-        _n: std::time::SystemTime,
-    ) -> Result<rustls::client::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::ServerCertVerified::assertion())
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.supported_schemes.clone()
     }
 }
 
 pub fn create_tls_config(config: &Config) -> Arc<rustls::ClientConfig> {
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let mut tls_config = rustls::ClientConfig::builder()
-        .with_safe_defaults()
-        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_root_certificates(roots)
         .with_no_client_auth();
+
     if !config.ssl_verify_cert {
         tls_config
             .dangerous()
-            .set_certificate_verifier(Arc::new(NoCertificateVerification));
+            .set_certificate_verifier(Arc::new(InsecureSkipCertificateVerification::new()));
     }
+
     Arc::new(tls_config)
 }

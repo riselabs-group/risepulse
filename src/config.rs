@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
-use std::process;
+
 use std::time::Duration;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -10,6 +10,10 @@ pub struct Config {
     pub smtp_port: u16,
     pub imap_port: u16,
     pub email_domain: String,
+    /// Stable, unique identifier for one benchmark repetition.
+    pub benchmark_run_id: String,
+    /// Reproducible payload selection and scheduling seed.
+    pub random_seed: u64,
     pub user_password: String,
     pub ssl_verify_cert: bool,
     #[serde(with = "humantime_serde")]
@@ -57,29 +61,85 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn load_or_generate() -> Self {
+    pub fn validate(&self) -> Result<(), String> {
+        rustls::pki_types::ServerName::try_from(self.target_host.clone())
+            .map_err(|_| "target_host is not a valid TLS DNS name or IP address".to_string())?;
+        let run_id_valid = !self.benchmark_run_id.is_empty()
+            && self.benchmark_run_id.len() <= 128
+            && self
+                .benchmark_run_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+        if !run_id_valid {
+            return Err("benchmark_run_id must be 1-128 ASCII letters, digits, dots, underscores, or hyphens".to_string());
+        }
+        if self.benchmark_run_id == "smoke-local-r1" {
+            return Err(
+                "benchmark_run_id is still the generated placeholder; assign a fresh run ID"
+                    .to_string(),
+            );
+        }
+        if self.global_socket_timeout.is_zero()
+            || self.s1_barrier_timeout.is_zero()
+            || self.s1_imap_max_wait_for_sender.is_zero()
+            || self.s2_smtp_injection_timeout.is_zero()
+            || self.s2_smtp_rcpt_timeout.is_zero()
+            || self.imap_poll_interval_base.is_zero()
+        {
+            return Err("timeouts must be greater than zero".to_string());
+        }
+        if self.smtp_response_buffer_size == 0
+            || self.smtp_max_response_size < 4
+            || self.mpsc_channel_capacity == 0
+            || self.s1_pairs_count == 0
+            || self.s1_msgs_per_user == 0
+            || self.s1_imap_max_poll_attempts == 0
+            || self.s2_subscribers_count == 0
+            || self.s2_messages_to_send == 0
+            || self.s2_max_workers == 0
+            || self.s2_imap_max_poll_attempts == 0
+        {
+            return Err("counts, worker limits, channel capacity, and response sizes must be greater than zero".to_string());
+        }
+        if !self.imap_poll_interval_jitter.is_finite()
+            || self.imap_poll_interval_jitter < 0.0
+            || !self.s1_startup_jitter_max.is_finite()
+            || self.s1_startup_jitter_max < 0.0
+        {
+            return Err("jitter values must be finite and non-negative".to_string());
+        }
+        if !self.s1_sender_template.contains("{id}")
+            || !self.s1_receiver_template.contains("{id}")
+            || !self.s2_subscriber_template.contains("{id}")
+        {
+            return Err("sender, receiver, and subscriber templates must contain {id}".to_string());
+        }
+        if self.s1_receiver_offset == 0 && self.s1_sender_template == self.s1_receiver_template {
+            return Err("scenario 1 sender and receiver address ranges overlap".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn load_or_generate() -> Result<Option<Self>, String> {
         let config_path = "config.toml";
 
         if !Path::new(config_path).exists() {
             println!("⚙️ No 'config.toml' found. Generating an enterprise configuration file...");
             fs::write(config_path, DEFAULT_TOML_TEMPLATE)
-                .expect("Failed to write default config.toml");
+                .map_err(|error| format!("failed to write default config.toml: {error}"))?;
             println!("✅ Successfully created 'config.toml'!");
             println!(
                 "🛑 [RISElabs Action]: Please edit 'config.toml' with your server specs before running the benchmark."
             );
-            process::exit(0);
+            return Ok(None);
         }
 
-        let config_str = fs::read_to_string(config_path).expect("Failed to read config.toml");
-        match toml::from_str(&config_str) {
-            Ok(config) => config,
-            Err(e) => {
-                eprintln!("❌ CRITICAL: Error parsing 'config.toml': {}", e);
-                eprintln!("💡 Forensics: Check for formatting errors or typos in your TOML keys.");
-                process::exit(1);
-            }
-        }
+        let config_str = fs::read_to_string(config_path)
+            .map_err(|error| format!("failed to read config.toml: {error}"))?;
+        let config = toml::from_str::<Self>(&config_str)
+            .map_err(|error| format!("failed to parse config.toml: {error}"))?;
+        config.validate()?;
+        Ok(Some(config))
     }
 }
 
@@ -98,16 +158,22 @@ target_host = "127.0.0.1"
 # The orchestrator will dynamically replace `{domain}` in your templates with this value.
 email_domain = "riselabs.local"
 
-# PORTS: Target protocols for execution. 
-# Recommendations:
-#   - SMTP: 25 (Standard), 587 (Submission/STARTTLS), 465 (Implicit TLS)
-#   - IMAP: 143 (Standard/STARTTLS), 993 (Implicit TLS)
+# BENCHMARK_RUN_ID: A unique, stable identifier for exactly one measured repetition.
+# Use only ASCII letters, digits, dots, underscores, and hyphens.
+# Example: v046-S0-U-s1-low-r1-20260807T120000Z
+benchmark_run_id = "smoke-local-r1"
+
+# RANDOM_SEED: Keep identical across directly compared variants and record it in every report.
+random_seed = 20260807
+
+# PORTS: RISEPulse currently performs implicit TLS immediately after TCP connect.
+# Use SMTP 465 and IMAP 993. Ports 587/143 require STARTTLS, which this client does not implement.
 smtp_port = 465
 imap_port = 993
 
 # USER_PASSWORD: The shared authentication credential. 
 # RISEPulse assumes symmetric provisioning (all provisioned benchmark accounts share this password).
-user_password = "YourSecretPassword"
+user_password = "[REDACTED]"
 
 # SSL_VERIFY_CERT: Security strictness for TLS/SSL connections.
 # Set to `false` if your target server uses a self-signed certificate or is in a local test lab.
@@ -179,8 +245,8 @@ s1_msgs_per_user = 10
 # `{id}` will be dynamically replaced by the current sequence number.
 # `{domain}` will be automatically replaced by `email_domain`.
 # ADVANCED OVERRIDE: You can hardcode domains here if needed (e.g., "bench{id}@custom-domain.com").
-s1_sender_template = "bench{id}@{domain}"
-s1_receiver_template = "bench{id}@{domain}"
+s1_sender_template = "benchuser{id}@{domain}"
+s1_receiver_template = "recvuser{id}@{domain}"
 
 # S1_RECEIVER_OFFSET: Mathematical separation between sender and receiver IDs.
 # If offset is 100: Sender `bench1` will explicitly target Receiver `bench101`.
@@ -215,7 +281,7 @@ s1_imap_max_wait_for_sender = "300s"
 # 🌟 DYNAMIC MULTI-DOMAIN TEMPLATES:
 # You can easily test cross-domain routing by setting different domains for the Admin and Subscribers.
 s2_admin_email_template = "channel_admin@{domain}"
-s2_subscriber_template = "sub{id}@{domain}"
+s2_subscriber_template = "subscriber{id}@{domain}"
 
 # S2_SUBSCRIBERS_COUNT: The breadth of the fan-out constraint. 
 # Defines exactly how many recipients are packed into the SMTP `RCPT TO` envelope.
@@ -243,3 +309,36 @@ s2_smtp_injection_timeout = "120s"
 # Must be kept low (e.g., "2s") so a single bad recipient doesn't stall the entire broadcast injection.
 s2_smtp_rcpt_timeout = "2s"
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::{Config, DEFAULT_TOML_TEMPLATE};
+
+    fn default_config() -> Config {
+        toml::from_str(DEFAULT_TOML_TEMPLATE).unwrap()
+    }
+
+    #[test]
+    fn generated_placeholder_run_id_is_rejected() {
+        assert!(default_config().validate().is_err());
+    }
+
+    #[test]
+    fn valid_fresh_run_id_passes_validation() {
+        let mut config = default_config();
+        config.benchmark_run_id = "v046-S0-U-s1-low-r1-20260807T120000Z".to_string();
+        assert_eq!(config.validate(), Ok(()));
+    }
+
+    #[test]
+    fn invalid_ranges_fail_before_network_activity() {
+        let mut config = default_config();
+        config.benchmark_run_id = "fresh-run".to_string();
+        config.s2_max_workers = 0;
+        assert!(config.validate().is_err());
+
+        config.s2_max_workers = 1;
+        config.imap_poll_interval_jitter = -1.0;
+        assert!(config.validate().is_err());
+    }
+}
