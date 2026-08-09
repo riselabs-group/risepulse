@@ -605,13 +605,12 @@ dependencies = [
 
 [[package]]
 name = "risepulse"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-imap",
  "base64 0.21.7",
  "futures-util",
  "humantime-serde",
- "libc",
  "mimalloc",
  "rand",
  "rustls",

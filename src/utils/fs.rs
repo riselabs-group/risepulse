@@ -1,31 +1,7 @@
 use crate::config::Config;
 use std::fs;
 use std::io::Write;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-
-fn rename_no_replace(source: &Path, destination: &Path) -> Result<(), String> {
-    let source = std::ffi::CString::new(source.as_os_str().as_bytes())
-        .map_err(|_| format!("invalid staging path: {}", source.display()))?;
-    let destination = std::ffi::CString::new(destination.as_os_str().as_bytes())
-        .map_err(|_| format!("invalid report path: {}", destination.display()))?;
-    // SAFETY: both pointers are valid NUL-terminated strings for the duration
-    // of the call. RENAME_NOREPLACE makes publication race-safe.
-    let result = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            libc::AT_FDCWD,
-            destination.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error().to_string())
-    }
-}
 
 pub fn publish_report_bundle(
     results_root: &Path,
@@ -43,25 +19,36 @@ pub fn publish_report_bundle(
     })?;
 
     let final_directory = results_root.join(run_id);
+    let lock_path = results_root.join(format!(".{run_id}.lock"));
     let staging_directory = results_root.join(format!(
         ".{run_id}.tmp-{}-{}",
         std::process::id(),
         std::thread::current().name().unwrap_or("worker")
     ));
 
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+        .map_err(|error| format!("failed to acquire report bundle lock: {error}"))?;
+
     if final_directory.exists() {
+        drop(lock);
+        let _ = fs::remove_file(&lock_path);
         return Err(format!(
             "report bundle already exists for this run ID: {}",
             final_directory.display()
         ));
     }
 
-    fs::create_dir(&staging_directory).map_err(|error| {
-        format!(
+    if let Err(error) = fs::create_dir(&staging_directory) {
+        drop(lock);
+        let _ = fs::remove_file(&lock_path);
+        return Err(format!(
             "failed to create report staging directory '{}': {error}",
             staging_directory.display()
-        )
-    })?;
+        ));
+    }
 
     let result = (|| {
         for (name, content) in [(text_name, text), (json_name, json)] {
@@ -88,7 +75,7 @@ pub fn publish_report_bundle(
                 )
             })?;
 
-        rename_no_replace(&staging_directory, &final_directory).map_err(|error| {
+        fs::rename(&staging_directory, &final_directory).map_err(|error| {
             format!(
                 "failed to atomically publish report bundle '{}': {error}",
                 final_directory.display()
@@ -100,6 +87,8 @@ pub fn publish_report_bundle(
     if result.is_err() {
         let _ = fs::remove_dir_all(&staging_directory);
     }
+    drop(lock);
+    let _ = fs::remove_file(&lock_path);
     result
 }
 
@@ -221,6 +210,44 @@ mod tests {
         );
         assert!(root.join("run-2").is_dir());
         assert!(fs::read_dir(root.join("run-2")).unwrap().next().is_none());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_publishers_have_exactly_one_winner() {
+        let root = std::env::temp_dir().join(format!(
+            "risepulse-report-contention-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut workers = Vec::new();
+
+        for marker in [b"first".as_slice(), b"second".as_slice()] {
+            let root = root.clone();
+            let barrier = barrier.clone();
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                publish_report_bundle(
+                    &root,
+                    "run-3",
+                    "scenario1.txt",
+                    marker,
+                    "scenario1.json",
+                    marker,
+                )
+            }));
+        }
+
+        let successes = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .filter(Result::is_ok)
+            .count();
+        assert_eq!(successes, 1);
+        assert!(root.join("run-3/scenario1.txt").is_file());
+        assert!(root.join("run-3/scenario1.json").is_file());
 
         fs::remove_dir_all(root).unwrap();
     }
