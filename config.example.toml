@@ -12,16 +12,22 @@ target_host = "127.0.0.1"
 # The orchestrator will dynamically replace `{domain}` in your templates with this value.
 email_domain = "riselabs.local"
 
-# PORTS: Target protocols for execution. 
-# Recommendations:
-#   - SMTP: 25 (Standard), 587 (Submission/STARTTLS), 465 (Implicit TLS)
-#   - IMAP: 143 (Standard/STARTTLS), 993 (Implicit TLS)
+# BENCHMARK_RUN_ID: A unique, stable identifier for exactly one measured repetition.
+# Use only ASCII letters, digits, dots, underscores, and hyphens.
+# Example: v046-S0-U-s1-low-r1-20260807T120000Z
+benchmark_run_id = "smoke-local-r1"
+
+# RANDOM_SEED: Keep identical across directly compared variants and record it in every report.
+random_seed = 20260807
+
+# PORTS: RISEPulse currently performs implicit TLS immediately after TCP connect.
+# Use SMTP 465 and IMAP 993. Ports 587/143 require STARTTLS, which this client does not implement.
 smtp_port = 465
 imap_port = 993
 
 # USER_PASSWORD: The shared authentication credential. 
 # RISEPulse assumes symmetric provisioning (all provisioned benchmark accounts share this password).
-user_password = "YourSecretPassword"
+user_password = "[REDACTED]"
 
 # SSL_VERIFY_CERT: Security strictness for TLS/SSL connections.
 # Set to `false` if your target server uses a self-signed certificate or is in a local test lab.
@@ -93,8 +99,8 @@ s1_msgs_per_user = 10
 # `{id}` will be dynamically replaced by the current sequence number.
 # `{domain}` will be automatically replaced by `email_domain`.
 # ADVANCED OVERRIDE: You can hardcode domains here if needed (e.g., "bench{id}@custom-domain.com").
-s1_sender_template = "bench{id}@{domain}"
-s1_receiver_template = "bench{id}@{domain}"
+s1_sender_template = "benchuser{id}@{domain}"
+s1_receiver_template = "recvuser{id}@{domain}"
 
 # S1_RECEIVER_OFFSET: Mathematical separation between sender and receiver IDs.
 # If offset is 100: Sender `bench1` will explicitly target Receiver `bench101`.
@@ -129,7 +135,7 @@ s1_imap_max_wait_for_sender = "300s"
 # 🌟 DYNAMIC MULTI-DOMAIN TEMPLATES:
 # You can easily test cross-domain routing by setting different domains for the Admin and Subscribers.
 s2_admin_email_template = "channel_admin@{domain}"
-s2_subscriber_template = "sub{id}@{domain}"
+s2_subscriber_template = "subscriber{id}@{domain}"
 
 # S2_SUBSCRIBERS_COUNT: The breadth of the fan-out constraint. 
 # Defines exactly how many recipients are packed into the SMTP `RCPT TO` envelope.

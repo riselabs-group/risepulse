@@ -1,5 +1,5 @@
-use rand::Rng;
-use std::collections::HashMap;
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Barrier, mpsc};
@@ -7,18 +7,52 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::config::Config;
-use crate::metrics::{MetricMessage, MetricRow, MetricStage, spawn_metrics_collector};
-use crate::network::imap::connect_and_login_imap;
-use crate::network::smtp::{connect_and_auth_smtp, send_smtp_cmd};
-use crate::utils::payload::build_ready_payloads;
+use crate::metrics::{
+    MetricMessage, MetricRow, MetricStage, MetricSummary, spawn_metrics_collector,
+};
+use crate::network::imap::{connect_and_login_imap, reconcile_run_delivery};
+use crate::network::smtp::{connect_and_auth_smtp, is_smtp_success, send_smtp_cmd};
+use crate::utils::fs::publish_report_bundle;
+use crate::utils::payload::{build_ready_payloads, deterministic_jitter, imap_run_search_criteria};
 
-pub async fn run_scenario_1(config: Config, payloads: Vec<String>) {
+#[derive(Serialize)]
+struct Scenario1JsonReport {
+    schema_version: u32,
+    run_id: String,
+    scenario: &'static str,
+    target_host: String,
+    smtp_port: u16,
+    imap_port: u16,
+    email_domain: String,
+    tls_certificate_verification: bool,
+    pairs: usize,
+    messages_per_pair: usize,
+    payload_pool_count: usize,
+    socket_timeout_seconds: f64,
+    observer_timeout_seconds: f64,
+    stagger_delay_ms: u64,
+    startup_jitter_max_seconds: f64,
+    random_seed: u64,
+    expected_messages: usize,
+    smtp_accepted_messages: usize,
+    unique_expected_sequences_observed: usize,
+    smtp_acceptance_rate_percent: f64,
+    delivery_rate_percent: f64,
+    measured_duration_seconds: f64,
+    smtp_messages_per_second: f64,
+    verified_deliveries_per_second: f64,
+    stages: BTreeMap<String, MetricSummary>,
+    errors: BTreeMap<String, usize>,
+}
+
+pub async fn run_scenario_1(config: Config, payloads: Vec<String>) -> Result<(), String> {
     println!("\n{}", "=".repeat(95));
     println!("🚀 SCENARIO 1: RISEPulse DECOUPLED P2P BENCHMARK");
     println!("{}", "=".repeat(95));
 
     let pairs = config.s1_pairs_count;
     let barrier = Arc::new(Barrier::new(pairs + 1));
+    let (ready_tx, mut ready_rx) = mpsc::channel::<Result<(), String>>(pairs);
 
     let (tx, rx) = mpsc::channel::<MetricMessage>(config.mpsc_channel_capacity);
 
@@ -27,7 +61,9 @@ pub async fn run_scenario_1(config: Config, payloads: Vec<String>) {
     let tls_config = Arc::new(tokio_rustls::TlsConnector::from(
         crate::network::tls::create_tls_config(&config),
     ));
-    let server_name = rustls::ServerName::try_from(config.target_host.as_str()).unwrap();
+    let server_name = rustls::pki_types::ServerName::try_from(config.target_host.clone())
+        .map_err(|_| "target_host is not a valid TLS server name".to_string())?;
+    let payload_pool_count = payloads.len();
     let payloads_arc = Arc::new(payloads);
 
     let mut join_set = JoinSet::new();
@@ -41,20 +77,63 @@ pub async fn run_scenario_1(config: Config, payloads: Vec<String>) {
             tls_config.clone(),
             server_name.clone(),
             barrier.clone(),
+            ready_tx.clone(),
         ));
+    }
+    drop(ready_tx);
+
+    let readiness = timeout(config.s1_barrier_timeout, async {
+        let mut ready_count = 0;
+        let mut setup_errors = Vec::new();
+        for _ in 0..pairs {
+            match ready_rx.recv().await {
+                Some(Ok(())) => ready_count += 1,
+                Some(Err(error)) => setup_errors.push(error),
+                None => {
+                    setup_errors.push("receiver readiness channel closed early".to_string());
+                    break;
+                }
+            }
+        }
+        (ready_count, setup_errors)
+    })
+    .await;
+
+    let (ready_count, setup_errors) = match readiness {
+        Ok(result) => result,
+        Err(_) => {
+            join_set.abort_all();
+            return Err("timed out waiting for IMAP receiver readiness".to_string());
+        }
+    };
+
+    if ready_count != pairs || !setup_errors.is_empty() {
+        let error = format!(
+            "only {ready_count}/{pairs} IMAP receivers became ready; errors: {}",
+            setup_errors
+                .into_iter()
+                .take(5)
+                .collect::<Vec<_>>()
+                .join(" | ")
+        );
+        eprintln!("❌ INVALID RUN: {error}");
+        join_set.abort_all();
+        return Err(error);
     }
 
     if timeout(config.s1_barrier_timeout, barrier.wait())
         .await
         .is_err()
     {
-        println!("❌ CRITICAL ERROR: Orchestrator timed out waiting for IMAP receivers. Aborting!");
-        return;
+        return Err("orchestrator timed out waiting for IMAP receivers".to_string());
     }
 
     println!("✅ All IMAP receivers connected and waiting behind the barrier...");
     println!("🔥 Starting SMTP Senders...");
 
+    // Start before spawning sender tasks so task scheduling and the first SMTP
+    // operations cannot occur outside the measured interval.
+    let global_start_time = Instant::now();
     for i in 1..=pairs {
         join_set.spawn(smtp_sender_task(
             i,
@@ -66,30 +145,35 @@ pub async fn run_scenario_1(config: Config, payloads: Vec<String>) {
         ));
     }
 
-    let global_start_time = Instant::now();
-
-    drop(tx);
-
-    let (metrics_map, err_counts, total_sent, total_delivered) = metrics_handle.await.unwrap();
-    let global_duration = global_start_time.elapsed().as_secs_f64();
-
-    while let Some(res) = join_set.join_next().await {
-        if let Err(e) = res {
-            println!(
-                "⚠️ SEVERE WARNING: A worker task panicked or was cancelled! {:?}",
-                e
-            );
+    let mut worker_failures = Vec::new();
+    while let Some(result) = join_set.join_next().await {
+        if let Err(error) = result {
+            worker_failures.push(error.to_string());
         }
     }
+    drop(tx);
+
+    if !worker_failures.is_empty() {
+        return Err(format!(
+            "worker task failures: {}",
+            worker_failures.join(" | ")
+        ));
+    }
+
+    let (metrics_map, err_counts, total_sent, total_delivered) = metrics_handle
+        .await
+        .map_err(|error| format!("metrics collector task failed: {error}"))?;
+    let global_duration = global_start_time.elapsed().as_secs_f64();
 
     print_report(
         &config,
+        payload_pool_count,
         global_duration,
         metrics_map,
         err_counts,
         total_sent,
         total_delivered,
-    );
+    )
 }
 
 async fn imap_receiver_task(
@@ -97,8 +181,9 @@ async fn imap_receiver_task(
     cfg: Config,
     t_chan: mpsc::Sender<MetricMessage>,
     tls_conn: Arc<tokio_rustls::TlsConnector>,
-    s_name: rustls::ServerName,
+    s_name: rustls::pki_types::ServerName<'static>,
     b: Arc<Barrier>,
+    ready: mpsc::Sender<Result<(), String>>,
 ) {
     let rec_id = i + cfg.s1_receiver_offset;
     let receiver_email = cfg
@@ -110,7 +195,14 @@ async fn imap_receiver_task(
         sleep(Duration::from_millis(i as u64 * cfg.s1_stagger_delay_ms)).await;
     }
 
-    let mut initial_count = 0;
+    let run_search = match imap_run_search_criteria(&cfg.benchmark_run_id) {
+        Ok(search) => search,
+        Err(error) => {
+            let _ = ready.send(Err(error.clone())).await;
+            let _ = t_chan.send(MetricMessage::RecordError(error)).await;
+            return;
+        }
+    };
 
     let setup_start = Instant::now();
     let mut session_opt =
@@ -124,27 +216,52 @@ async fn imap_receiver_task(
                     .await;
 
                 let search_start = Instant::now();
-                if let Ok(Ok(ids)) = timeout(
-                    cfg.global_socket_timeout,
-                    session.search(&cfg.imap_search_criteria),
-                )
-                .await
-                {
-                    initial_count = ids.len();
-                    let _ = t_chan
-                        .send(MetricMessage::Record(
-                            MetricStage::ImapDbQuery,
-                            search_start.elapsed(),
-                        ))
-                        .await;
+                match timeout(cfg.global_socket_timeout, session.search(&run_search)).await {
+                    Ok(Ok(ids)) if ids.is_empty() => {
+                        let _ = t_chan
+                            .send(MetricMessage::Record(
+                                MetricStage::ImapDbQuery,
+                                search_start.elapsed(),
+                            ))
+                            .await;
+                        let _ = ready.send(Ok(())).await;
+                        Some(session)
+                    }
+                    Ok(Ok(ids)) => {
+                        let error = format!(
+                            "{receiver_email}: benchmark_run_id '{}' already matches {} message(s)",
+                            cfg.benchmark_run_id,
+                            ids.len()
+                        );
+                        let _ = ready.send(Err(error.clone())).await;
+                        let _ = t_chan.send(MetricMessage::RecordError(error)).await;
+                        None
+                    }
+                    Ok(Err(error)) => {
+                        let error = format!("{receiver_email}: IMAP SEARCH failed: {error}");
+                        let _ = ready.send(Err(error.clone())).await;
+                        let _ = t_chan.send(MetricMessage::RecordError(error)).await;
+                        None
+                    }
+                    Err(_) => {
+                        let error = format!("{receiver_email}: IMAP SEARCH timed out");
+                        let _ = ready.send(Err(error.clone())).await;
+                        let _ = t_chan.send(MetricMessage::RecordError(error)).await;
+                        None
+                    }
                 }
-                Some(session)
             }
-            Err(e) => {
-                let _ = t_chan.send(MetricMessage::RecordError(e)).await;
+            Err(error) => {
+                let error = format!("{receiver_email}: {error}");
+                let _ = ready.send(Err(error.clone())).await;
+                let _ = t_chan.send(MetricMessage::RecordError(error)).await;
                 None
             }
         };
+
+    if session_opt.is_none() {
+        return;
+    }
 
     if timeout(cfg.s1_barrier_timeout, b.wait()).await.is_err() {
         let _ = t_chan
@@ -156,10 +273,13 @@ async fn imap_receiver_task(
     }
 
     let mut actual_received = 0;
-    let expected = initial_count + cfg.s1_msgs_per_user;
+    let mut delivery_complete = false;
+    let mut last_reconciliation_error: Option<String> = None;
+    let expected = cfg.s1_msgs_per_user;
     let polling_start = Instant::now();
+    let mut poll_attempts = 0;
 
-    while actual_received < cfg.s1_msgs_per_user {
+    while !delivery_complete && poll_attempts < cfg.s1_imap_max_poll_attempts {
         if polling_start.elapsed() >= cfg.s1_imap_max_wait_for_sender {
             let _ = t_chan
                 .send(MetricMessage::RecordError(format!(
@@ -170,32 +290,87 @@ async fn imap_receiver_task(
             break;
         }
 
+        if let Some(ref mut session) = session_opt {
+            let search_start = Instant::now();
+            match timeout(cfg.global_socket_timeout, session.search(&run_search)).await {
+                Ok(Ok(ids)) => {
+                    let _ = t_chan
+                        .send(MetricMessage::Record(
+                            MetricStage::ImapDbQuery,
+                            search_start.elapsed(),
+                        ))
+                        .await;
+                    match timeout(
+                        cfg.global_socket_timeout,
+                        reconcile_run_delivery(session, &cfg.benchmark_run_id, expected, &ids),
+                    )
+                    .await
+                    {
+                        Ok(Ok(reconciliation)) => {
+                            actual_received = expected - reconciliation.missing_sequences.len();
+                            if reconciliation.is_complete() {
+                                delivery_complete = true;
+                                last_reconciliation_error = None;
+                                break;
+                            }
+                            last_reconciliation_error = Some(format!(
+                                "missing={:?} duplicates={:?} unexpected={:?} malformed={}",
+                                reconciliation.missing_sequences,
+                                reconciliation.duplicate_sequences,
+                                reconciliation.unexpected_sequences,
+                                reconciliation.malformed_headers
+                            ));
+                        }
+                        Ok(Err(error)) => {
+                            let _ = t_chan
+                                .send(MetricMessage::RecordError(format!(
+                                    "IMAP reconciliation failed: {error}"
+                                )))
+                                .await;
+                        }
+                        Err(_) => {
+                            let _ = t_chan
+                                .send(MetricMessage::RecordError(
+                                    "IMAP reconciliation timed out".into(),
+                                ))
+                                .await;
+                        }
+                    }
+                }
+                Ok(Err(error)) => {
+                    let _ = t_chan
+                        .send(MetricMessage::RecordError(format!(
+                            "IMAP Search Error: {error}"
+                        )))
+                        .await;
+                }
+                Err(_) => {
+                    let _ = t_chan
+                        .send(MetricMessage::RecordError("IMAP Search Timeout".into()))
+                        .await;
+                }
+            }
+        }
+
         let session = match session_opt.take() {
-            Some(s) => s,
+            Some(session) => session,
             None => break,
         };
 
         let time_left = cfg
             .s1_imap_max_wait_for_sender
             .saturating_sub(polling_start.elapsed());
+        let idle_window = cfg.imap_poll_interval_base.min(time_left);
 
         let idle_result = async {
             let mut idle = session.idle();
             idle.init().await?;
             let (idle_wait, _) = idle.wait();
 
-            match timeout(time_left, idle_wait).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => return Err(e),
-                Err(_) => {
-                    let _ = idle.done().await;
-                    return Err(async_imap::error::Error::Io(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "IDLE wait timed out",
-                    )));
-                }
-            };
-            idle.done().await
+            match timeout(idle_window, idle_wait).await {
+                Ok(Ok(_)) | Err(_) => idle.done().await,
+                Ok(Err(error)) => Err(error),
+            }
         }
         .await;
 
@@ -214,11 +389,8 @@ async fn imap_receiver_task(
 
         if let Some(ref mut session) = session_opt {
             let search_start = Instant::now();
-            if let Ok(Ok(ids)) = timeout(
-                cfg.global_socket_timeout,
-                session.search(&cfg.imap_search_criteria),
-            )
-            .await
+            if let Ok(Ok(ids)) =
+                timeout(cfg.global_socket_timeout, session.search(&run_search)).await
             {
                 let _ = t_chan
                     .send(MetricMessage::Record(
@@ -226,14 +398,56 @@ async fn imap_receiver_task(
                         search_start.elapsed(),
                     ))
                     .await;
-                if ids.len() >= expected {
-                    actual_received = cfg.s1_msgs_per_user;
-                    break;
-                } else if ids.len() > initial_count {
-                    actual_received = ids.len() - initial_count;
+                match timeout(
+                    cfg.global_socket_timeout,
+                    reconcile_run_delivery(session, &cfg.benchmark_run_id, expected, &ids),
+                )
+                .await
+                {
+                    Ok(Ok(reconciliation)) => {
+                        actual_received = expected - reconciliation.missing_sequences.len();
+                        if reconciliation.is_complete() {
+                            delivery_complete = true;
+                            last_reconciliation_error = None;
+                            break;
+                        }
+                        last_reconciliation_error = Some(format!(
+                            "missing={:?} duplicates={:?} unexpected={:?} malformed={}",
+                            reconciliation.missing_sequences,
+                            reconciliation.duplicate_sequences,
+                            reconciliation.unexpected_sequences,
+                            reconciliation.malformed_headers
+                        ));
+                    }
+                    Ok(Err(error)) => {
+                        let _ = t_chan
+                            .send(MetricMessage::RecordError(format!(
+                                "IMAP reconciliation failed: {error}"
+                            )))
+                            .await;
+                    }
+                    Err(_) => {
+                        let _ = t_chan
+                            .send(MetricMessage::RecordError(
+                                "IMAP reconciliation timed out".into(),
+                            ))
+                            .await;
+                    }
                 }
             }
         }
+        poll_attempts += 1;
+    }
+
+    if !delivery_complete {
+        let detail = last_reconciliation_error
+            .unwrap_or_else(|| "no successful reconciliation was observed".to_string());
+        let _ = t_chan
+            .send(MetricMessage::RecordError(format!(
+                "IMAP reconciliation incomplete after {poll_attempts} attempts: unique expected sequences {actual_received}/{}; {detail}",
+                cfg.s1_msgs_per_user,
+            )))
+            .await;
     }
 
     if let Some(mut session) = session_opt {
@@ -257,7 +471,7 @@ async fn smtp_sender_task(
     cfg: Config,
     t_chan: mpsc::Sender<MetricMessage>,
     tls_conn: Arc<tokio_rustls::TlsConnector>,
-    s_name: rustls::ServerName,
+    s_name: rustls::pki_types::ServerName<'static>,
     pls: Arc<Vec<String>>,
 ) {
     let sender_email = cfg
@@ -269,18 +483,27 @@ async fn smtp_sender_task(
         .replace("{id}", &(i + cfg.s1_receiver_offset).to_string())
         .replace("{domain}", &cfg.email_domain);
 
-    let ready_payloads = build_ready_payloads(
+    let ready_payloads = match build_ready_payloads(
         &pls,
         &cfg.base_sender_template,
         &sender_email,
         cfg.s1_msgs_per_user,
-    );
+        &cfg.benchmark_run_id,
+        cfg.random_seed ^ i as u64,
+    ) {
+        Ok(payloads) => payloads,
+        Err(error) => {
+            let _ = t_chan.send(MetricMessage::RecordError(error)).await;
+            return;
+        }
+    };
 
     if cfg.s1_stagger_delay_ms > 0 {
         sleep(Duration::from_millis(i as u64 * cfg.s1_stagger_delay_ms)).await;
     }
     if cfg.s1_startup_jitter_max > 0.0 {
-        let jitter_time = rand::thread_rng().gen_range(0.0..cfg.s1_startup_jitter_max);
+        let jitter_time =
+            deterministic_jitter(cfg.random_seed, i as u64, 0, cfg.s1_startup_jitter_max);
         sleep(Duration::from_secs_f64(jitter_time)).await;
     }
 
@@ -315,7 +538,7 @@ async fn smtp_sender_task(
         )
         .await
         {
-            Ok(res) if res.starts_with("250") => {}
+            Ok(res) if is_smtp_success(&res, &["250"]) => {}
             Ok(res) => {
                 let _ = t_chan
                     .send(MetricMessage::RecordError(format!(
@@ -345,7 +568,7 @@ async fn smtp_sender_task(
             )
             .await
             {
-                Ok(res) if res.starts_with("250") || res.starts_with("251") => {}
+                Ok(res) if is_smtp_success(&res, &["250", "251"]) => {}
                 Ok(res) => {
                     let _ = t_chan
                         .send(MetricMessage::RecordError(format!(
@@ -369,7 +592,7 @@ async fn smtp_sender_task(
 
         if !msg_failed {
             match send_smtp_cmd(&cfg, cfg.global_socket_timeout, &mut reader, "DATA").await {
-                Ok(res) if res.starts_with("354") => {}
+                Ok(res) if is_smtp_success(&res, &["354"]) => {}
                 Ok(res) => {
                     let _ = t_chan
                         .send(MetricMessage::RecordError(format!(
@@ -400,7 +623,7 @@ async fn smtp_sender_task(
             )
             .await
             {
-                Ok(res) if res.starts_with("250") => {
+                Ok(res) if is_smtp_success(&res, &["250"]) => {
                     let _ = t_chan
                         .send(MetricMessage::Record(
                             MetricStage::SmtpPayload,
@@ -416,6 +639,7 @@ async fn smtp_sender_task(
                             res.trim()
                         )))
                         .await;
+                    msg_failed = true;
                 }
                 Err(e) => {
                     let _ = t_chan
@@ -424,6 +648,7 @@ async fn smtp_sender_task(
                             e
                         )))
                         .await;
+                    msg_failed = true;
                 }
             }
         }
@@ -435,25 +660,33 @@ async fn smtp_sender_task(
 
     let _ = t_chan.send(MetricMessage::IncrementSent(success)).await;
 
-    let quit_start = Instant::now();
-    let _ = send_smtp_cmd(&cfg, cfg.global_socket_timeout, &mut reader, "QUIT").await;
-    let _ = t_chan
-        .send(MetricMessage::Record(
-            MetricStage::SmtpQuit,
-            quit_start.elapsed(),
-        ))
-        .await;
+    if success == cfg.s1_msgs_per_user {
+        let quit_start = Instant::now();
+        let _ = send_smtp_cmd(&cfg, cfg.global_socket_timeout, &mut reader, "QUIT").await;
+        let _ = t_chan
+            .send(MetricMessage::Record(
+                MetricStage::SmtpQuit,
+                quit_start.elapsed(),
+            ))
+            .await;
+    }
 }
 
 pub fn print_report(
     config: &Config,
+    payload_pool_count: usize,
     global_duration: f64,
     mut metrics_map: HashMap<MetricStage, MetricRow>,
     err_counts: HashMap<String, usize>,
     total_sent: usize,
     total_delivered: usize,
-) {
+) -> Result<(), String> {
     let expected_msgs = config.s1_pairs_count * config.s1_msgs_per_user;
+    let json_stages: BTreeMap<String, MetricSummary> = metrics_map
+        .iter_mut()
+        .map(|(stage, row)| (format!("{stage:?}"), row.summary()))
+        .collect();
+    let json_errors: BTreeMap<String, usize> = err_counts.clone().into_iter().collect();
 
     let mut report_buffer = String::new();
 
@@ -470,14 +703,15 @@ pub fn print_report(
     emit!(" 📊 LATENCY DISTRIBUTION & PROTOCOL METRICS");
     emit!("{}", "=".repeat(95));
     emit!(
-        "| {:<18} | {:<6} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} |",
+        "| {:<18} | {:<6} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} |",
         "TRANSACTION STAGE",
         "COUNT",
         "AVG(ms)",
         "MIN(ms)",
         "MAX(ms)",
         "P50(ms)",
-        "P95(ms)"
+        "P95(ms)",
+        "P99(ms)"
     );
     emit!("{}", "-".repeat(95));
 
@@ -490,21 +724,24 @@ pub fn print_report(
                     let max = row.max.as_secs_f64() * 1000.0;
                     let p50 = row.p50_latency().as_secs_f64() * 1000.0;
                     let p95 = row.p95_latency().as_secs_f64() * 1000.0;
+                    let p99 = row.p99_latency().as_secs_f64() * 1000.0;
                     emit!(
-                        "| {:<18} | {:<6} | {:>8.2} | {:>8.2} | {:>8.2} | {:>8.2} | {:>8.2} |",
+                        "| {:<18} | {:<6} | {:>8.2} | {:>8.2} | {:>8.2} | {:>8.2} | {:>8.2} | {:>8.2} |",
                         $name,
                         row.count,
                         avg,
                         min,
                         max,
                         p50,
-                        p95
+                        p95,
+                        p99
                     );
                 } else {
                     emit!(
-                        "| {:<18} | {:<6} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} |",
+                        "| {:<18} | {:<6} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} |",
                         $name,
                         "0",
+                        "-",
                         "-",
                         "-",
                         "-",
@@ -514,9 +751,10 @@ pub fn print_report(
                 }
             } else {
                 emit!(
-                    "| {:<18} | {:<6} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} |",
+                    "| {:<18} | {:<6} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} |",
                     $name,
                     "0",
+                    "-",
                     "-",
                     "-",
                     "-",
@@ -585,8 +823,8 @@ pub fn print_report(
         emit!("\n{}", "=".repeat(95));
         emit!(" 🚨 ANOMALY DETECTION & ERROR FORENSICS");
         emit!("{}", "=".repeat(95));
-        let mut sorted_errors: Vec<_> = err_counts.into_iter().collect();
-        sorted_errors.sort_by(|a, b| b.1.cmp(&a.1));
+        let mut sorted_errors: Vec<_> = err_counts.iter().collect();
+        sorted_errors.sort_by_key(|entry| std::cmp::Reverse(entry.1));
         for (err, count) in sorted_errors {
             emit!(
                 "   [CRITICAL] Fault occurrences: {:<4} | Reason: {}",
@@ -616,17 +854,54 @@ pub fn print_report(
     );
     emit!("{}", "=".repeat(95));
 
-    let _ = std::fs::create_dir_all("results");
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let json_report = Scenario1JsonReport {
+        schema_version: 2,
+        run_id: config.benchmark_run_id.clone(),
+        scenario: "p2p",
+        target_host: config.target_host.clone(),
+        smtp_port: config.smtp_port,
+        imap_port: config.imap_port,
+        email_domain: config.email_domain.clone(),
+        tls_certificate_verification: config.ssl_verify_cert,
+        pairs: config.s1_pairs_count,
+        messages_per_pair: config.s1_msgs_per_user,
+        payload_pool_count,
+        socket_timeout_seconds: config.global_socket_timeout.as_secs_f64(),
+        observer_timeout_seconds: config.s1_imap_max_wait_for_sender.as_secs_f64(),
+        stagger_delay_ms: config.s1_stagger_delay_ms,
+        startup_jitter_max_seconds: config.s1_startup_jitter_max,
+        random_seed: config.random_seed,
+        expected_messages: expected_msgs,
+        smtp_accepted_messages: total_sent,
+        unique_expected_sequences_observed: total_delivered,
+        smtp_acceptance_rate_percent: sent_rate,
+        delivery_rate_percent: deliv_rate,
+        measured_duration_seconds: global_duration,
+        smtp_messages_per_second: total_sent as f64 / safe_duration,
+        verified_deliveries_per_second: total_delivered as f64 / safe_duration,
+        stages: json_stages,
+        errors: json_errors,
+    };
+    let json_bytes = serde_json::to_vec_pretty(&json_report)
+        .map_err(|error| format!("failed to serialize JSON report: {error}"))?;
+    let report_directory = publish_report_bundle(
+        std::path::Path::new("results"),
+        &config.benchmark_run_id,
+        "scenario1.txt",
+        report_buffer.as_bytes(),
+        "scenario1.json",
+        &json_bytes,
+    )?;
+    println!(
+        "\n💾 Report bundle saved to -> {}",
+        report_directory.display()
+    );
 
-    let filepath = format!("results/RISEPulse_Scenario1_{}.txt", timestamp);
-    if let Ok(_) = std::fs::write(&filepath, report_buffer) {
-        println!(
-            "\n💾 [RISElabs Archive]: Report successfully saved to -> {}",
-            filepath
-        );
+    if total_sent != expected_msgs || total_delivered != expected_msgs || !err_counts.is_empty() {
+        return Err(format!(
+            "correctness gate failed: expected={expected_msgs} smtp_accepted={total_sent} unique_delivered={total_delivered} error_classes={}",
+            err_counts.len()
+        ));
     }
+    Ok(())
 }
